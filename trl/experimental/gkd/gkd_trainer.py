@@ -181,7 +181,12 @@ class GKDTrainer(SFTTrainer):
             )
 
         if isinstance(teacher_model, str):
+            if args.distributed_state.distributed_type in ["MULTI_GPU", "DEEPSPEED"]:
+                teacher_model_init_kwargs["device_map"] = None
+            teacher_use_cache = teacher_model_init_kwargs.pop("use_cache", None)
             teacher_model = AutoModelForCausalLM.from_pretrained(teacher_model, **teacher_model_init_kwargs)
+            if teacher_use_cache is not None:
+                teacher_model.config.use_cache = teacher_use_cache
 
         # Disable dropout in the model
         if args.disable_dropout:

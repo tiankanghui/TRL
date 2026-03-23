@@ -72,7 +72,7 @@ class GKDConfig(SFTConfig):
         },
     )
     max_new_tokens: int = field(
-        default=128,
+        default=8192,
         metadata={"help": "Maximum number of tokens to generate per completion."},
     )
     teacher_model_name_or_path: str | None = field(

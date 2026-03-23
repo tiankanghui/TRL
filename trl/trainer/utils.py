@@ -1044,7 +1044,9 @@ def create_model_from_path(
         kwargs (`dict`):
             Initialization keyword arguments to pass to the model's `from_pretrained` method. When `'dtype'` is
             specified, it can be either a `torch.dtype` or one of the strings: `'bfloat16'`, `'float16'`, `'float32'`,
-            or `'auto'`. If not explicitly set, `dtype` defaults to `'float32'`.
+            or `'auto'`. If not explicitly set, `dtype` defaults to `'float32'`. If `'use_cache'` is passed, it is not
+            forwarded to `from_pretrained` (some model classes reject it); it is applied to `model.config.use_cache`
+            after loading.
 
     Returns:
         [`~transformers.PreTrainedModel`]:
@@ -1060,11 +1062,14 @@ def create_model_from_path(
             "Invalid `dtype` passed to the config. Expected either 'auto' or a string representing "
             f"a valid `torch.dtype` (e.g., 'float32'), but got {dtype}."
         )
+    use_cache = kwargs.pop("use_cache", None)
     kwargs["device_map"] = kwargs.get("device_map", "auto")
     if architecture is None:
         config = AutoConfig.from_pretrained(model_id)
         architecture = getattr(transformers, config.architectures[0])
     model = architecture.from_pretrained(model_id, **kwargs)
+    if use_cache is not None:
+        model.config.use_cache = use_cache
     return model
 
 
