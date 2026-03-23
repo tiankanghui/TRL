@@ -147,3 +147,4 @@ wandb/
 # uv
 uv.lock
 *.whl
+work_dir/
