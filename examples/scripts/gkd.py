@@ -23,18 +23,36 @@
 
 """
 # Full training:
+accelerate launch --multi_gpu --num_processes=8 examples/scripts/gkd.py \
+    --model_name_or_path /mnt/shared-storage-gpfs2/gpfs2-shared-public/huggingface/hub/models--Qwen--Qwen3.5-0.8B/snapshots/2fc06364715b967f1860aea9cf38778875588b17 \
+    --teacher_model_name_or_path /mnt/shared-storage-gpfs2/gpfs2-shared-public/huggingface/hub/models--Qwen--Qwen3.5-9B/snapshots/c202236235762e1c871ad0ccb60c8ee5ba337b9a \
+    --dataset_name /mnt/shared-storage-gpfs2/sfteval/tiankanghui/trl/reasoning-gdk-data \
+    --learning_rate 2e-5 \
+    --per_device_train_batch_size 1 \
+    --gradient_accumulation_steps 2 \
+    --output_dir /mnt/shared-storage-gpfs2/sfteval/tiankanghui/trl/test-output/gkd-model \
+    --logging_steps 1 \
+    --save_steps 100 \
+    --save_total_limit 2 \
+    --max_new_tokens 1024 \
+    --max_length 4096 \
+    --lmbda 1.0 \
+    --num_train_epochs 1
+
+
 python examples/scripts/gkd.py \
     --model_name_or_path /mnt/shared-storage-gpfs2/gpfs2-shared-public/huggingface/hub/models--Qwen--Qwen3.5-0.8B/snapshots/2fc06364715b967f1860aea9cf38778875588b17 \
     --teacher_model_name_or_path /mnt/shared-storage-gpfs2/gpfs2-shared-public/huggingface/hub/models--Qwen--Qwen3.5-9B/snapshots/c202236235762e1c871ad0ccb60c8ee5ba337b9a \
-    --dataset_name /mnt/shared-storage-gpfs2/sfteval/tiankanghui/trl/chatbot_arena_completions \
+    --dataset_name /mnt/shared-storage-gpfs2/sfteval/tiankanghui/trl/reasoning-gdk-data \
     --learning_rate 2e-5 \
     --per_device_train_batch_size 4 \
     --gradient_accumulation_steps 2 \
-    --output_dir gkd-model \
+    --output_dir /mnt/shared-storage-gpfs2/sfteval/tiankanghui/trl/test-output/gkd-model \
     --logging_steps 1 \
     --max_new_tokens 1024 \
+    --max_length 4096 \
     --lmbda 1.0 \
-    --num_train_epochs 1 
+    --num_train_epochs 1
 
 # Local dataset (save once with network, then pass --dataset_name /path/to/data):
 # python -c "from datasets import load_dataset; load_dataset('trl-lib/chatbot_arena_completions').save_to_disk('/path/to/data')"
@@ -57,10 +75,15 @@ python examples/scripts/gkd.py \
 
 import os
 from collections import Counter
+from dataclasses import dataclass
+from io import BytesIO
+from pathlib import Path
+from typing import Any
 
 import torch
 from datasets import load_dataset, load_from_disk
-from transformers import AutoTokenizer, GenerationConfig
+from PIL import Image
+from transformers import AutoProcessor, GenerationConfig
 
 from trl import (
     LogCompletionsCallback,
@@ -71,6 +94,7 @@ from trl import (
     get_peft_config,
     get_quantization_config,
 )
+from trl.data_utils import prepare_multimodal_messages
 from trl.experimental.gkd import GKDConfig, GKDTrainer
 
 
@@ -141,12 +165,187 @@ def print_gkd_model_placement(trainer: GKDTrainer) -> None:
     print("=== 结束 ===\n")
 
 
+@dataclass
+class DataCollatorForVisionLanguageGKD:
+    """
+    Data collator for multimodal GKD prompt-completion datasets.
+
+    Expected dataset format per example:
+    - `prompt` (`list[dict]`):
+      ChatML messages before the assistant target.
+    - `completion` (`list[dict]`):
+      ChatML assistant target messages.
+    - `images` (`list`):
+      A list of image objects (e.g. PIL.Image.Image).
+    - `image` (*optional*):
+      A single image. If present, it is converted to `images=[image]`.
+
+    The collator returns:
+    - `input_ids`, `attention_mask`, `labels` for student/teacher forward
+    - `prompts`, `prompt_attention_mask` for on-policy generation
+    - vision tensors returned by processor (e.g. `pixel_values`, `image_grid_thw`)
+    """
+
+    processor: Any
+    max_length: int | None = None
+    ignore_index: int = -100
+
+    def _to_pil_image(self, image_like: Any, sample_idx: int, field_name: str, image_idx: int) -> Image.Image:
+        if isinstance(image_like, Image.Image):
+            return image_like.convert("RGB")
+        if isinstance(image_like, str):
+            path = Path(image_like)
+            if not path.is_file():
+                raise FileNotFoundError(
+                    f"Invalid image path at sample {sample_idx}, field `{field_name}[{image_idx}]`: {image_like}"
+                )
+            with Image.open(path) as img:
+                return img.convert("RGB")
+        if isinstance(image_like, dict):
+            image_bytes = image_like.get("bytes")
+            image_path = image_like.get("path")
+            if image_bytes is not None:
+                with Image.open(BytesIO(image_bytes)) as img:
+                    return img.convert("RGB")
+            if image_path is not None:
+                path = Path(image_path)
+                if not path.is_file():
+                    raise FileNotFoundError(
+                        f"Invalid image path at sample {sample_idx}, field `{field_name}[{image_idx}]`: {image_path}"
+                    )
+                with Image.open(path) as img:
+                    return img.convert("RGB")
+
+        raise TypeError(
+            f"Unsupported image type at sample {sample_idx}, field `{field_name}[{image_idx}]`: "
+            f"{type(image_like).__name__}. Expected path string, PIL image, or datasets image dict."
+        )
+
+    def _get_images(self, example: dict[str, Any]) -> list[Any]:
+        if "images" in example:
+            raw_images = example["images"]
+            if raw_images is None:
+                return []
+            if not isinstance(raw_images, list):
+                raise TypeError(
+                    f"Field `images` must be a list, got {type(raw_images).__name__}."
+                )
+            return raw_images
+        if "image" in example:
+            return [] if example["image"] is None else [example["image"]]
+        return []
+
+    def __call__(self, examples: list[dict[str, Any]]) -> dict[str, torch.Tensor]:
+        prompts_text = []
+        full_text = []
+        images_batch = []
+
+        for sample_idx, example in enumerate(examples):
+            if "prompt" not in example or "completion" not in example:
+                raise KeyError("Each example must contain `prompt` and `completion` for multimodal GKD training.")
+            raw_images = self._get_images(example)
+            field_name = "images" if "images" in example else "image"
+            example_images = [
+                self._to_pil_image(image_like, sample_idx=sample_idx, field_name=field_name, image_idx=i)
+                for i, image_like in enumerate(raw_images)
+            ]
+            prompt_messages = prepare_multimodal_messages(example["prompt"], images=example_images)
+            completion_messages = prepare_multimodal_messages(example["completion"], images=[])
+            prompts_text.append(
+                self.processor.apply_chat_template(prompt_messages, tokenize=False, add_generation_prompt=True)
+            )
+            full_text.append(self.processor.apply_chat_template(prompt_messages + completion_messages, tokenize=False))
+            images_batch.append(example_images)
+
+        processor_kwargs = {
+            "text": prompts_text,
+            "padding": True,
+            "padding_side": "left",
+            "return_tensors": "pt",
+            "add_special_tokens": False,
+        }
+        if self.max_length is not None:
+            processor_kwargs["truncation"] = True
+            processor_kwargs["max_length"] = self.max_length
+        if not all(img_list == [] for img_list in images_batch):
+            processor_kwargs["images"] = images_batch
+        prompt_batch = self.processor(**processor_kwargs)
+
+        processor_kwargs["text"] = full_text
+        full_batch = self.processor(**processor_kwargs)
+
+        input_ids = full_batch["input_ids"]
+        attention_mask = full_batch["attention_mask"]
+        prompt_attention_mask = prompt_batch["attention_mask"]
+        prompt_input_ids = prompt_batch["input_ids"]
+        labels = input_ids.clone()
+        labels[attention_mask == 0] = self.ignore_index
+
+        prompt_lengths = prompt_attention_mask.sum(dim=1)
+        full_lengths = attention_mask.sum(dim=1)
+        for i in range(input_ids.size(0)):
+            completion_start = int((input_ids.size(1) - full_lengths[i] + prompt_lengths[i]).item())
+            labels[i, :completion_start] = self.ignore_index
+
+        output = {
+            "input_ids": input_ids,
+            "attention_mask": attention_mask,
+            "labels": labels,
+            "prompts": prompt_input_ids,
+            "prompt_attention_mask": prompt_attention_mask,
+        }
+        for key in ("pixel_values", "pixel_attention_mask", "image_sizes", "image_grid_thw"):
+            if key in full_batch:
+                output[key] = full_batch[key]
+
+        return output
+
+
+def filter_by_length_exact(example, processor, max_length):
+    """精确计算长度，会加载图片，速度较慢"""
+    try:
+        from trl.data_utils import prepare_multimodal_messages
+        from PIL import Image
+        from pathlib import Path
+        
+        # 加载图片（简化版，按需扩展）
+        raw_images = example.get("images") or ([example["image"]] if example.get("image") else [])
+        images = []
+        for img_like in (raw_images if isinstance(raw_images, list) else [raw_images]):
+            if img_like is None:
+                continue
+            if isinstance(img_like, Image.Image):
+                images.append(img_like.convert("RGB"))
+            elif isinstance(img_like, str) and Path(img_like).is_file():
+                images.append(Image.open(img_like).convert("RGB"))
+            # 其他类型按需扩展...
+        
+        # 准备 messages（传入真实图片）
+        prompt_messages = prepare_multimodal_messages(example["prompt"], images=images)
+        completion_messages = prepare_multimodal_messages(example["completion"], images=[])
+        full_messages = prompt_messages + completion_messages
+        
+        # 应用 template + tokenize（processor 会自动处理图片占位）
+        text = processor.apply_chat_template(full_messages, tokenize=False, add_generation_prompt=False)
+        
+        # 关键：传入图片和文本一起 tokenize，得到真实长度
+        encoded = processor(text=text, images=images if images else None, 
+                           truncation=False, add_special_tokens=False)
+        
+        return len(encoded["input_ids"]) <= max_length
+    except Exception:
+        return False
+
 if __name__ == "__main__":
     parser = TrlParser((ScriptArguments, GKDConfig, ModelConfig))
     script_args, training_args, model_args = parser.parse_args_and_config()
 
+    import os
+    local_rank = int(os.environ.get("LOCAL_RANK", 0))
+    device_map = {"": local_rank} 
+
     ################
-    # Model & Tokenizer
+    # Model & Processor
     ################
     model_kwargs = dict(
         revision=model_args.model_revision,
@@ -158,10 +357,99 @@ if __name__ == "__main__":
     quantization_config = get_quantization_config(model_args)
     if quantization_config is not None:
         # Passing None would not be treated the same as omitting the argument, so we include it only when valid.
-        model_kwargs["device_map"] = get_kbit_device_map()
+        # model_kwargs["device_map"] = get_kbit_device_map()
+        model_kwargs["device_map"] = device_map
         model_kwargs["quantization_config"] = quantization_config
 
     training_args.model_init_kwargs = model_kwargs
+
+    teacher_model_kwargs = dict(
+        revision=model_args.model_revision,
+        trust_remote_code=model_args.trust_remote_code,
+        attn_implementation=model_args.attn_implementation,
+        dtype=model_args.dtype,
+        use_cache=True,
+    )
+    if quantization_config is not None:
+        # Passing None would not be treated the same as omitting the argument, so we include it only when valid.
+        # teacher_model_kwargs["device_map"] = get_kbit_device_map()
+        teacher_model_kwargs["device_map"] = device_map
+        teacher_model_kwargs["quantization_config"] = quantization_config
+    else:
+        teacher_model_kwargs.setdefault("device_map", "auto")
+
+    training_args.teacher_model_init_kwargs = teacher_model_kwargs
+
+    processor = AutoProcessor.from_pretrained(
+        model_args.model_name_or_path,
+        revision=model_args.model_revision,
+        trust_remote_code=model_args.trust_remote_code,
+    )
+    if hasattr(processor, "tokenizer"):
+        processor.tokenizer.padding_side = "left"
+        if processor.tokenizer.pad_token is None:
+            processor.tokenizer.pad_token = processor.tokenizer.eos_token
+
+    ################
+    # Dataset
+    ################
+    dataset_path = script_args.dataset_name
+    if (
+        dataset_path
+        and os.path.isdir(dataset_path)
+        and os.path.isfile(os.path.join(dataset_path, "dataset_dict.json"))
+    ):
+        dataset = load_from_disk(dataset_path)
+    else:
+        dataset = load_dataset(dataset_path, name=script_args.dataset_config)
+
+    # ============ 新增：按长度过滤 ============
+    if training_args.max_length is not None:
+        print(f"🔍 开始过滤长度 > {training_args.max_length} 的样本...")
+        
+        # 选择过滤函数（推荐方案一）
+        filter_func = lambda x: filter_by_length_exact(x, processor, training_args.max_length)
+        
+        # 应用过滤（按 split 分别处理）
+        if script_args.dataset_train_split in dataset:
+            dataset[script_args.dataset_train_split] = dataset[script_args.dataset_train_split].filter(
+                filter_func, num_proc=8, desc="Filtering train set"
+            )
+        if script_args.dataset_test_split in dataset:
+            dataset[script_args.dataset_test_split] = dataset[script_args.dataset_test_split].filter(
+                filter_func, num_proc=8, desc="Filtering eval set"
+            )
+        print("✅ 过滤完成")
+    # =========================================
+
+    ################
+    # Training
+    ################
+    # trainer = GKDTrainer(
+    #     model=model_args.model_name_or_path,
+    #     teacher_model=training_args.teacher_model_name_or_path,
+    #     args=training_args,
+    #     train_dataset=dataset[script_args.dataset_train_split],
+    #     eval_dataset=dataset[script_args.dataset_test_split] if training_args.eval_strategy != "no" else None,
+    #     processing_class=tokenizer,
+    #     peft_config=get_peft_config(model_args),
+    # )
+
+    from student_qwen_3_5 import StudentQwen3_5ForConditionalGeneration
+
+    student_kwargs = dict(training_args.model_init_kwargs or {})
+
+    # 如果你没开量化（quantization_config is None），要保证多卡加载行为和原 create_model_from_path 一致
+    # if "quantization_config" not in student_kwargs:
+    #     student_kwargs.setdefault("device_map", "auto")
+
+    student_use_cache = student_kwargs.pop("use_cache", None)
+    student_model = StudentQwen3_5ForConditionalGeneration.from_pretrained(
+        model_args.model_name_or_path,
+        **student_kwargs,
+    )
+    if student_use_cache is not None:
+        student_model.config.use_cache = student_use_cache
 
     teacher_model_kwargs = dict(
         revision=model_args.model_revision,
@@ -179,38 +467,16 @@ if __name__ == "__main__":
 
     training_args.teacher_model_init_kwargs = teacher_model_kwargs
 
-    tokenizer = AutoTokenizer.from_pretrained(
-        model_args.model_name_or_path,
-        revision=model_args.model_revision,
-        trust_remote_code=model_args.trust_remote_code,
-        padding_side="left",
-    )
-    if tokenizer.pad_token is None:
-        tokenizer.pad_token = tokenizer.eos_token
+    vlm_collator = DataCollatorForVisionLanguageGKD(processor=processor, max_length=training_args.max_length)
 
-    ################
-    # Dataset
-    ################
-    dataset_path = script_args.dataset_name
-    if (
-        dataset_path
-        and os.path.isdir(dataset_path)
-        and os.path.isfile(os.path.join(dataset_path, "dataset_dict.json"))
-    ):
-        dataset = load_from_disk(dataset_path)
-    else:
-        dataset = load_dataset(dataset_path, name=script_args.dataset_config)
-
-    ################
-    # Training
-    ################
     trainer = GKDTrainer(
-        model=model_args.model_name_or_path,
+        model=student_model,  # 这里传对象
         teacher_model=training_args.teacher_model_name_or_path,
         args=training_args,
         train_dataset=dataset[script_args.dataset_train_split],
         eval_dataset=dataset[script_args.dataset_test_split] if training_args.eval_strategy != "no" else None,
-        processing_class=tokenizer,
+        data_collator=vlm_collator,
+        processing_class=processor,
         peft_config=get_peft_config(model_args),
     )
 

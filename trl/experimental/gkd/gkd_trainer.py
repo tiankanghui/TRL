@@ -208,7 +208,8 @@ class GKDTrainer(SFTTrainer):
             "do_sample": True,
             "top_k": 0,
             "use_cache": False if args.gradient_checkpointing else True,
-            "pad_token_id": self.processing_class.pad_token_id,
+            # "pad_token_id": self.processing_class.pad_token_id,
+            "pad_token_id": self.processing_class.tokenizer.pad_token_id if isinstance(self.processing_class, ProcessorMixin) else self.processing_class.pad_token_id,  
         }
         self.generation_config = GenerationConfig(**generation_kwargs)
         # Keep training-specific generation kwargs to overwrite model's original generation config
@@ -295,6 +296,11 @@ class GKDTrainer(SFTTrainer):
             return jsd
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
+        vision_kwargs = {}
+        for key in ("pixel_values", "pixel_attention_mask", "image_sizes", "image_grid_thw"):
+            if key in inputs:
+                vision_kwargs[key] = inputs[key]
+
         if self.use_liger_gkd_loss:
             # Forward only through the base models (avoid lm_head to save memory)
             unwrapped_student = self.accelerator.unwrap_model(model)
@@ -365,6 +371,7 @@ class GKDTrainer(SFTTrainer):
             student_outputs = model(
                 input_ids=inputs["input_ids"],
                 attention_mask=inputs["attention_mask"],
+                **vision_kwargs,
             )
 
             # compute teacher output in eval mode
@@ -373,6 +380,7 @@ class GKDTrainer(SFTTrainer):
                 teacher_outputs = self.teacher_model(
                     input_ids=inputs["input_ids"],
                     attention_mask=inputs["attention_mask"],
+                    **vision_kwargs,
                 )
 
             # slice the logits for the generated tokens using the inputs["prompts"] lengths
@@ -397,12 +405,18 @@ class GKDTrainer(SFTTrainer):
 
     @staticmethod
     def generate_on_policy_outputs(model, inputs, generation_config, pad_token_id=None):
+        generation_vision_kwargs = {}
+        for key in ("pixel_values", "pixel_attention_mask", "image_sizes", "image_grid_thw"):
+            if key in inputs:
+                generation_vision_kwargs[key] = inputs[key]
+
         # Generate output with respect to the prompt-only
         generated_outputs = model.generate(
             input_ids=inputs["prompts"],
             attention_mask=inputs.get("prompt_attention_mask", None),
             generation_config=generation_config,
             return_dict_in_generate=True,
+            **generation_vision_kwargs,
         )
 
         # Get the generated token IDs
@@ -437,7 +451,7 @@ class GKDTrainer(SFTTrainer):
                 ) as unwrapped_model
             ):
                 new_input_ids, new_attention_mask, new_labels = self.generate_on_policy_outputs(
-                    unwrapped_model, inputs, self.generation_config, self.processing_class.pad_token_id
+                    unwrapped_model, inputs, self.generation_config, self.processing_class.tokenizer.pad_token_id if isinstance(self.processing_class, ProcessorMixin) else self.processing_class.pad_token_id
                 )
             inputs["input_ids"] = new_input_ids
             inputs["attention_mask"] = new_attention_mask
@@ -451,8 +465,34 @@ class GKDTrainer(SFTTrainer):
                 ) as unwrapped_model
             ):
                 new_input_ids, new_attention_mask, new_labels = self.generate_on_policy_outputs(
-                    unwrapped_model, inputs, self.generation_config, self.processing_class.pad_token_id
+                    unwrapped_model, inputs, self.generation_config, self.processing_class.tokenizer.pad_token_id if isinstance(self.processing_class, ProcessorMixin) else self.processing_class.pad_token_id
                 )
+                # debug: print one student-generated sample periodically
+                # if self.accelerator.is_main_process:
+                #     tokenizer = self.processing_class.tokenizer if hasattr(self.processing_class, "tokenizer") else self.processing_class
+
+                #     # 取第一个样本
+                #     prompt_ids_padded = inputs["prompts"][0].detach().cpu()
+                #     prompt_mask = inputs["prompt_attention_mask"][0].detach().cpu().bool()
+
+                #     gen_ids_padded = new_input_ids[0].detach().cpu()
+                #     gen_mask = new_attention_mask[0].detach().cpu().bool()
+
+                #     # 去掉 padding
+                #     prompt_ids = prompt_ids_padded[prompt_mask]
+                #     gen_ids = gen_ids_padded[gen_mask]
+
+                #     # completion = generated_sequence 去掉 prompt 前缀
+                #     prompt_len = prompt_ids.numel()
+                #     completion_ids = gen_ids[prompt_len:] if gen_ids.numel() > prompt_len else gen_ids.new_empty((0,), dtype=gen_ids.dtype)
+
+                #     prompt_text = tokenizer.decode(prompt_ids.tolist(), skip_special_tokens=True)
+                #     completion_text = tokenizer.decode(completion_ids.tolist(), skip_special_tokens=True)
+
+                #     print(f"\n[DEBUG][step={self.state.global_step}] prompt_len={prompt_len}, gen_len={gen_ids.numel()}, completion_len={completion_ids.numel()}")
+                #     print(f"[DEBUG][prompt]\n{prompt_text[:800]}")
+                #     print(f"[DEBUG][completion]\n{completion_text[:800]}\n")
+
             inputs["input_ids"] = new_input_ids
             inputs["attention_mask"] = new_attention_mask
             inputs["labels"] = new_labels
