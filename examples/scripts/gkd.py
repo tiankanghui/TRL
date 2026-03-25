@@ -333,7 +333,9 @@ def filter_by_length_exact(example, processor, max_length):
                            truncation=False, add_special_tokens=False)
         
         return len(encoded["input_ids"]) <= max_length
-    except Exception:
+    except Exception as e:
+        # 把真实报错打印出来，如果是 NoneType 或者是路径不对，你一眼就能看出来
+        print(f"\n[Filter Error] 样本处理失败，原因: {e}")
         return False
 
 if __name__ == "__main__":
@@ -384,6 +386,8 @@ if __name__ == "__main__":
         model_args.model_name_or_path,
         revision=model_args.model_revision,
         trust_remote_code=model_args.trust_remote_code,
+        max_pixels= int(1024 * 4.5 * 32 * 32),
+        min_pixels=int(64  * 32 * 32),
     )
     if hasattr(processor, "tokenizer"):
         processor.tokenizer.padding_side = "left"
@@ -406,10 +410,13 @@ if __name__ == "__main__":
     # ============ 新增：按长度过滤 ============
     if training_args.max_length is not None:
         print(f"🔍 开始过滤长度 > {training_args.max_length} 的样本...")
-        
-        # 选择过滤函数（推荐方案一）
+
         filter_func = lambda x: filter_by_length_exact(x, processor, training_args.max_length)
-        
+
+        # 记录过滤前样本数
+        train_before = len(dataset[script_args.dataset_train_split]) if script_args.dataset_train_split in dataset else 0
+        eval_before = len(dataset[script_args.dataset_test_split]) if script_args.dataset_test_split in dataset else 0
+
         # 应用过滤（按 split 分别处理）
         if script_args.dataset_train_split in dataset:
             dataset[script_args.dataset_train_split] = dataset[script_args.dataset_train_split].filter(
@@ -419,7 +426,34 @@ if __name__ == "__main__":
             dataset[script_args.dataset_test_split] = dataset[script_args.dataset_test_split].filter(
                 filter_func, num_proc=8, desc="Filtering eval set"
             )
+
+        # 记录过滤后样本数
+        train_after = len(dataset[script_args.dataset_train_split]) if script_args.dataset_train_split in dataset else 0
+        eval_after = len(dataset[script_args.dataset_test_split]) if script_args.dataset_test_split in dataset else 0
+
+        # 统计过滤数量
+        train_filtered = train_before - train_after
+        eval_filtered = eval_before - eval_after
+        total_before = train_before + eval_before
+        total_after = train_after + eval_after
+        total_filtered = total_before - total_after
+
         print("✅ 过滤完成")
+        if train_before > 0:
+            print(
+                f"[train] 过滤前: {train_before}, 过滤后: {train_after}, "
+                f"过滤数: {train_filtered}, 保留率: {train_after / train_before:.2%}"
+            )
+        if eval_before > 0:
+            print(
+                f"[eval ] 过滤前: {eval_before}, 过滤后: {eval_after}, "
+                f"过滤数: {eval_filtered}, 保留率: {eval_after / eval_before:.2%}"
+            )
+        if total_before > 0:
+            print(
+                f"[total] 过滤前: {total_before}, 过滤后: {total_after}, "
+                f"过滤数: {total_filtered}, 保留率: {total_after / total_before:.2%}"
+            )
     # =========================================
 
     ################
@@ -435,7 +469,8 @@ if __name__ == "__main__":
     #     peft_config=get_peft_config(model_args),
     # )
 
-    from student_qwen_3_5 import StudentQwen3_5ForConditionalGeneration
+    # from student_qwen_3_5 import StudentQwen3_5ForConditionalGeneration
+    from transformers.models.qwen3_5.modeling_qwen3_5 import StudentQwen3_5ForConditionalGeneration
 
     student_kwargs = dict(training_args.model_init_kwargs or {})
 
@@ -466,6 +501,7 @@ if __name__ == "__main__":
         teacher_model_kwargs.setdefault("device_map", "auto")
 
     training_args.teacher_model_init_kwargs = teacher_model_kwargs
+    print(training_args)
 
     vlm_collator = DataCollatorForVisionLanguageGKD(processor=processor, max_length=training_args.max_length)
 
@@ -489,7 +525,7 @@ if __name__ == "__main__":
         completions_callback = LogCompletionsCallback(trainer, generation_config, num_prompts=8)
         trainer.add_callback(completions_callback)
 
-    trainer.train()
+    trainer.train(resume_from_checkpoint=training_args.resume_from_checkpoint)
 
     # Save and push to hub
     trainer.save_model(training_args.output_dir)

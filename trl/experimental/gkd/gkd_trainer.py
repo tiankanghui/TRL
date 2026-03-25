@@ -149,6 +149,7 @@ class GKDTrainer(SFTTrainer):
                 temperature=args.temperature,
                 compiled=False,
             )
+            print("use liger gkd loss")
             self.use_liger_gkd_loss = True
 
         super().__init__(
@@ -315,6 +316,7 @@ class GKDTrainer(SFTTrainer):
                 input_ids=inputs["input_ids"],
                 attention_mask=inputs["attention_mask"],
                 use_cache=False,
+                **vision_kwargs,
             )
 
             self.teacher_model.eval()
@@ -330,6 +332,7 @@ class GKDTrainer(SFTTrainer):
                     input_ids=inputs["input_ids"],
                     attention_mask=inputs["attention_mask"],
                     use_cache=False,
+                    **vision_kwargs,
                 )
 
             # hidden states (shifted)
@@ -345,6 +348,11 @@ class GKDTrainer(SFTTrainer):
                 labels_mask, inputs["input_ids"], torch.full_like(inputs["input_ids"], -100)
             )
             true_labels = masked_input_ids[:, 1:].contiguous()
+
+            # 【修复点 2】：把 Prompt 区域强行设置为 -100，让 Liger 忽略！
+            prompt_lengths = inputs["prompts"].shape[1]
+            # 注意：true_labels 已经 shift 了一位，所以 prompt 索引是 :prompt_lengths - 1
+            true_labels[:, :prompt_lengths - 1] = -100 
 
             # Release intermediate tensors
             del labels_mask, masked_input_ids
@@ -363,6 +371,16 @@ class GKDTrainer(SFTTrainer):
                 student_bias=getattr(student_head, "bias", None),
                 teacher_bias=getattr(teacher_head, "bias", None),
             )
+
+            # 4. 【核心修复 2】：手动把 SUM 变成 MEAN！
+            # 统计有多少个真正参与算 Loss 的 token (排除了 padding 和 prompt)
+            valid_tokens = (true_labels != -100).sum() 
+            
+            # 防止除以 0 导致 nan
+            if valid_tokens > 0:
+                loss = loss / valid_tokens
+            else:
+                loss = loss * 0.0 # fallback
 
             # Release hidden states after loss computation
             del student_hidden, teacher_hidden, true_labels
@@ -411,11 +429,13 @@ class GKDTrainer(SFTTrainer):
                 generation_vision_kwargs[key] = inputs[key]
 
         # Generate output with respect to the prompt-only
+        # 把这个属性直接塞进 config 里
+        generation_config.return_dict_in_generate = True
+        
         generated_outputs = model.generate(
             input_ids=inputs["prompts"],
             attention_mask=inputs.get("prompt_attention_mask", None),
             generation_config=generation_config,
-            return_dict_in_generate=True,
             **generation_vision_kwargs,
         )
 
