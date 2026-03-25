@@ -298,7 +298,14 @@ class GKDTrainer(SFTTrainer):
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         vision_kwargs = {}
-        for key in ("pixel_values", "pixel_attention_mask", "image_sizes", "image_grid_thw"):
+        for key in (
+            "pixel_values",
+            "pixel_attention_mask",
+            "image_sizes",
+            "image_grid_thw",
+            "pixel_values_videos",
+            "video_grid_thw",
+        ):
             if key in inputs:
                 vision_kwargs[key] = inputs[key]
 
@@ -424,7 +431,14 @@ class GKDTrainer(SFTTrainer):
     @staticmethod
     def generate_on_policy_outputs(model, inputs, generation_config, pad_token_id=None):
         generation_vision_kwargs = {}
-        for key in ("pixel_values", "pixel_attention_mask", "image_sizes", "image_grid_thw"):
+        for key in (
+            "pixel_values",
+            "pixel_attention_mask",
+            "image_sizes",
+            "image_grid_thw",
+            "pixel_values_videos",
+            "video_grid_thw",
+        ):
             if key in inputs:
                 generation_vision_kwargs[key] = inputs[key]
 

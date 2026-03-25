@@ -73,9 +73,10 @@ python examples/scripts/gkd.py \
     --lora_alpha 16
 """
 
+import copy
 import os
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -100,6 +101,42 @@ from trl.experimental.gkd import GKDConfig, GKDTrainer
 
 # Enable logging in a Hugging Face Space
 os.environ.setdefault("TRACKIO_SPACE_ID", "trl-trackio")
+
+
+_FRAME_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
+
+
+def _list_video_frames_from_dir(video_dir: str, sample_idx: int | None = None, field_name: str | None = None, video_idx: int | None = None) -> list[str]:
+    path = Path(video_dir)
+    if not path.exists():
+        raise FileNotFoundError(f"Invalid video path: {video_dir}")
+    if not path.is_dir():
+        raise TypeError(
+            f"Video path must be a frame directory, got non-directory path: {video_dir}."
+        )
+
+    frame_paths = sorted(
+        str(frame_path)
+        for frame_path in path.iterdir()
+        if frame_path.is_file() and frame_path.suffix.lower() in _FRAME_SUFFIXES
+    )
+    if not frame_paths:
+        location = f"sample {sample_idx}, field `{field_name}[{video_idx}]`" if sample_idx is not None else video_dir
+        raise ValueError(f"No frame images found at {location}: {video_dir}")
+    return frame_paths
+
+
+@dataclass
+class CustomScriptArguments(ScriptArguments):
+    r"""
+    Arguments for the script.
+
+    Args:
+        video_fps (`float`, *optional*, defaults to `2.0`):
+            Sampling fps used for video inputs.
+    """
+
+    video_fps: float = field(default=2.0, metadata={"help": "Sampling fps used for video inputs."})
 
 
 def _summarize_devices(name: str, module: torch.nn.Module) -> None:
@@ -179,6 +216,10 @@ class DataCollatorForVisionLanguageGKD:
       A list of image objects (e.g. PIL.Image.Image).
     - `image` (*optional*):
       A single image. If present, it is converted to `images=[image]`.
+    - `videos` (`list[dict]`, *optional*):
+      A list of video dictionaries. Each item should contain a `path` key.
+    - `video` (*optional*):
+      A single video path or dictionary. If present, it is converted to `videos=[video]`.
 
     The collator returns:
     - `input_ids`, `attention_mask`, `labels` for student/teacher forward
@@ -189,6 +230,7 @@ class DataCollatorForVisionLanguageGKD:
     processor: Any
     max_length: int | None = None
     ignore_index: int = -100
+    video_fps: float = 2.0
 
     def _to_pil_image(self, image_like: Any, sample_idx: int, field_name: str, image_idx: int) -> Image.Image:
         if isinstance(image_like, Image.Image):
@@ -235,27 +277,116 @@ class DataCollatorForVisionLanguageGKD:
             return [] if example["image"] is None else [example["image"]]
         return []
 
+    def _get_videos(self, example: dict[str, Any]) -> list[Any]:
+        if "videos" in example:
+            raw_videos = example["videos"]
+            if raw_videos is None:
+                return []
+            if not isinstance(raw_videos, list):
+                raise TypeError(f"Field `videos` must be a list, got {type(raw_videos).__name__}.")
+            return raw_videos
+        if "video" in example:
+            return [] if example["video"] is None else [example["video"]]
+        return []
+
+    def _resolve_video_path(self, video_like: Any, sample_idx: int, field_name: str, video_idx: int) -> str:
+        if isinstance(video_like, str):
+            video_path = video_like
+        elif isinstance(video_like, dict):
+            video_path = video_like.get("path")
+            if video_path is None:
+                raise KeyError(
+                    f"Missing `path` in video dict at sample {sample_idx}, field `{field_name}[{video_idx}]`."
+                )
+        else:
+            raise TypeError(
+                f"Unsupported video type at sample {sample_idx}, field `{field_name}[{video_idx}]`: "
+                f"{type(video_like).__name__}. Expected path string or dict with `path`."
+            )
+
+        path = Path(video_path)
+        if not path.exists():
+            raise FileNotFoundError(
+                f"Invalid video path at sample {sample_idx}, field `{field_name}[{video_idx}]`: {video_path}"
+            )
+        return str(path)
+
+    def _prepare_video_messages(self, messages: list[dict[str, Any]], video_paths: list[str]) -> list[dict[str, Any]]:
+        if not video_paths:
+            return copy.deepcopy(messages)
+
+        prepared = copy.deepcopy(messages)
+        video_entries = [{"type": "video", "video": video_path, "fps": self.video_fps} for video_path in video_paths]
+
+        first_user_idx = next((idx for idx, msg in enumerate(prepared) if msg.get("role") == "user"), None)
+        if first_user_idx is None:
+            raise ValueError("Video sample must contain at least one user message.")
+
+        user_message = prepared[first_user_idx]
+        user_content = user_message.get("content")
+        if isinstance(user_content, str):
+            user_message["content"] = [*video_entries, {"type": "text", "text": user_content}]
+        elif isinstance(user_content, list):
+            user_message["content"] = [*video_entries, *user_content]
+        else:
+            raise TypeError(
+                f"Unsupported user content type for video sample: {type(user_content).__name__}. "
+                "Expected string or list."
+            )
+
+        return prepared
+
     def __call__(self, examples: list[dict[str, Any]]) -> dict[str, torch.Tensor]:
         prompts_text = []
         full_text = []
         images_batch = []
+        videos_batch = []
+        videos_metadata_batch = []
 
         for sample_idx, example in enumerate(examples):
             if "prompt" not in example or "completion" not in example:
                 raise KeyError("Each example must contain `prompt` and `completion` for multimodal GKD training.")
             raw_images = self._get_images(example)
+            raw_videos = self._get_videos(example)
+            if raw_images and raw_videos:
+                raise ValueError("A sample cannot contain both image(s) and video(s) in this training script.")
             field_name = "images" if "images" in example else "image"
             example_images = [
                 self._to_pil_image(image_like, sample_idx=sample_idx, field_name=field_name, image_idx=i)
                 for i, image_like in enumerate(raw_images)
             ]
-            prompt_messages = prepare_multimodal_messages(example["prompt"], images=example_images)
-            completion_messages = prepare_multimodal_messages(example["completion"], images=[])
+            if raw_videos:
+                video_field_name = "videos" if "videos" in example else "video"
+                example_video_paths = [
+                    self._resolve_video_path(video_like, sample_idx, video_field_name, i)
+                    for i, video_like in enumerate(raw_videos)
+                ]
+                example_videos = [
+                    _list_video_frames_from_dir(video_path, sample_idx, video_field_name, i)
+                    for i, video_path in enumerate(example_video_paths)
+                ]
+                example_videos_metadata = [
+                    {
+                        "total_num_frames": len(video_frames),
+                        "fps": self.video_fps,
+                        "frames_indices": list(range(len(video_frames))),
+                    }
+                    for video_frames in example_videos
+                ]
+                prompt_messages = self._prepare_video_messages(example["prompt"], video_paths=example_video_paths)
+                completion_messages = self._prepare_video_messages(example["completion"], video_paths=[])
+            else:
+                example_videos = []
+                example_videos_metadata = []
+                prompt_messages = prepare_multimodal_messages(example["prompt"], images=example_images)
+                completion_messages = prepare_multimodal_messages(example["completion"], images=[])
             prompts_text.append(
                 self.processor.apply_chat_template(prompt_messages, tokenize=False, add_generation_prompt=True)
             )
             full_text.append(self.processor.apply_chat_template(prompt_messages + completion_messages, tokenize=False))
             images_batch.append(example_images)
+            videos_batch.append(example_videos)
+            videos_metadata_batch.append(example_videos_metadata)
 
         processor_kwargs = {
             "text": prompts_text,
@@ -267,8 +398,16 @@ class DataCollatorForVisionLanguageGKD:
         if self.max_length is not None:
             processor_kwargs["truncation"] = True
             processor_kwargs["max_length"] = self.max_length
-        if not all(img_list == [] for img_list in images_batch):
+        has_images = not all(img_list == [] for img_list in images_batch)
+        has_videos = not all(video_list == [] for video_list in videos_batch)
+        if has_images and has_videos:
+            raise ValueError("A batch cannot mix image and video samples in this training script.")
+        if has_images:
             processor_kwargs["images"] = images_batch
+        elif has_videos:
+            processor_kwargs["videos"] = videos_batch
+            processor_kwargs["video_metadata"] = videos_metadata_batch
+            processor_kwargs["do_sample_frames"] = False
         prompt_batch = self.processor(**processor_kwargs)
 
         processor_kwargs["text"] = full_text
@@ -294,20 +433,50 @@ class DataCollatorForVisionLanguageGKD:
             "prompts": prompt_input_ids,
             "prompt_attention_mask": prompt_attention_mask,
         }
-        for key in ("pixel_values", "pixel_attention_mask", "image_sizes", "image_grid_thw"):
+        for key in (
+            "pixel_values",
+            "pixel_attention_mask",
+            "image_sizes",
+            "image_grid_thw",
+            "pixel_values_videos",
+            "video_grid_thw",
+        ):
             if key in full_batch:
                 output[key] = full_batch[key]
 
         return output
 
 
-def filter_by_length_exact(example, processor, max_length):
+def _prepare_video_messages_for_filter(messages: list[dict[str, Any]], video_paths: list[str], video_fps: float):
+    if not video_paths:
+        return copy.deepcopy(messages)
+
+    prepared = copy.deepcopy(messages)
+    video_entries = [{"type": "video", "video": video_path, "fps": video_fps} for video_path in video_paths]
+    first_user_idx = next((idx for idx, msg in enumerate(prepared) if msg.get("role") == "user"), None)
+    if first_user_idx is None:
+        raise ValueError("Video sample must contain at least one user message.")
+
+    user_message = prepared[first_user_idx]
+    user_content = user_message.get("content")
+    if isinstance(user_content, str):
+        user_message["content"] = [*video_entries, {"type": "text", "text": user_content}]
+    elif isinstance(user_content, list):
+        user_message["content"] = [*video_entries, *user_content]
+    else:
+        raise TypeError(
+            f"Unsupported user content type for video sample: {type(user_content).__name__}. Expected string or list."
+        )
+    return prepared
+
+
+def filter_by_length_exact(example, processor, max_length, video_fps: float = 2.0):
     """精确计算长度，会加载图片，速度较慢"""
     try:
         from trl.data_utils import prepare_multimodal_messages
         from PIL import Image
         from pathlib import Path
-        
+
         # 加载图片（简化版，按需扩展）
         raw_images = example.get("images") or ([example["image"]] if example.get("image") else [])
         images = []
@@ -320,17 +489,58 @@ def filter_by_length_exact(example, processor, max_length):
                 images.append(Image.open(img_like).convert("RGB"))
             # 其他类型按需扩展...
         
-        # 准备 messages（传入真实图片）
-        prompt_messages = prepare_multimodal_messages(example["prompt"], images=images)
-        completion_messages = prepare_multimodal_messages(example["completion"], images=[])
+        # 加载视频路径
+        raw_videos = example.get("videos") or ([example["video"]] if example.get("video") else [])
+        video_paths = []
+        videos = []
+        for video_like in (raw_videos if isinstance(raw_videos, list) else [raw_videos]):
+            if video_like is None:
+                continue
+            if isinstance(video_like, str):
+                video_path = video_like
+            elif isinstance(video_like, dict):
+                video_path = video_like.get("path")
+            else:
+                continue
+            if video_path is not None and Path(video_path).exists():
+                video_paths.append(str(video_path))
+                videos.append(_list_video_frames_from_dir(str(video_path)))
+
+        if images and videos:
+            return False
+
+        # 准备 messages（按图像或视频分支）
+        if videos:
+            prompt_messages = _prepare_video_messages_for_filter(example["prompt"], video_paths, video_fps)
+            completion_messages = _prepare_video_messages_for_filter(example["completion"], [], video_fps)
+        else:
+            prompt_messages = prepare_multimodal_messages(example["prompt"], images=images)
+            completion_messages = prepare_multimodal_messages(example["completion"], images=[])
         full_messages = prompt_messages + completion_messages
         
         # 应用 template + tokenize（processor 会自动处理图片占位）
         text = processor.apply_chat_template(full_messages, tokenize=False, add_generation_prompt=False)
         
         # 关键：传入图片和文本一起 tokenize，得到真实长度
-        encoded = processor(text=text, images=images if images else None, 
-                           truncation=False, add_special_tokens=False)
+        if videos:
+            video_metadata = [
+                {
+                    "total_num_frames": len(video_frames),
+                    "fps": video_fps,
+                    "frames_indices": list(range(len(video_frames))),
+                }
+                for video_frames in videos
+            ]
+            encoded = processor(
+                text=text,
+                videos=[videos],
+                video_metadata=[video_metadata],
+                do_sample_frames=False,
+                truncation=False,
+                add_special_tokens=False,
+            )
+        else:
+            encoded = processor(text=text, images=images if images else None, truncation=False, add_special_tokens=False)
         
         return len(encoded["input_ids"]) <= max_length
     except Exception as e:
@@ -339,7 +549,7 @@ def filter_by_length_exact(example, processor, max_length):
         return False
 
 if __name__ == "__main__":
-    parser = TrlParser((ScriptArguments, GKDConfig, ModelConfig))
+    parser = TrlParser((CustomScriptArguments, GKDConfig, ModelConfig))
     script_args, training_args, model_args = parser.parse_args_and_config()
 
     import os
@@ -388,6 +598,12 @@ if __name__ == "__main__":
         trust_remote_code=model_args.trust_remote_code,
         max_pixels= int(1024 * 4.5 * 32 * 32),
         min_pixels=int(64  * 32 * 32),
+        video_max_pixles = int(1024 * 4.5 * 32 * 32),
+        video_min_pixles = int(64  * 32 * 32),
+        video_total_pixles = int(1024 * 1 * 32 * 32),
+        min_frames = int(4),
+        max_frames = int(12),
+        pad_to_multiple_of = 2,
     )
     if hasattr(processor, "tokenizer"):
         processor.tokenizer.padding_side = "left"
@@ -411,7 +627,7 @@ if __name__ == "__main__":
     if training_args.max_length is not None:
         print(f"🔍 开始过滤长度 > {training_args.max_length} 的样本...")
 
-        filter_func = lambda x: filter_by_length_exact(x, processor, training_args.max_length)
+        filter_func = lambda x: filter_by_length_exact(x, processor, training_args.max_length, script_args.video_fps)
 
         # 记录过滤前样本数
         train_before = len(dataset[script_args.dataset_train_split]) if script_args.dataset_train_split in dataset else 0
@@ -469,8 +685,8 @@ if __name__ == "__main__":
     #     peft_config=get_peft_config(model_args),
     # )
 
-    # from student_qwen_3_5 import StudentQwen3_5ForConditionalGeneration
-    from transformers.models.qwen3_5.modeling_qwen3_5 import StudentQwen3_5ForConditionalGeneration
+    from student_qwen_3_5 import StudentQwen3_5ForConditionalGeneration
+    # from transformers.models.qwen3_5.modeling_qwen3_5 import StudentQwen3_5ForConditionalGeneration
 
     student_kwargs = dict(training_args.model_init_kwargs or {})
 
@@ -501,9 +717,10 @@ if __name__ == "__main__":
         teacher_model_kwargs.setdefault("device_map", "auto")
 
     training_args.teacher_model_init_kwargs = teacher_model_kwargs
-    print(training_args)
 
-    vlm_collator = DataCollatorForVisionLanguageGKD(processor=processor, max_length=training_args.max_length)
+    vlm_collator = DataCollatorForVisionLanguageGKD(
+        processor=processor, max_length=training_args.max_length, video_fps=script_args.video_fps
+    )
 
     trainer = GKDTrainer(
         model=student_model,  # 这里传对象
